@@ -1,5 +1,6 @@
 import { jsPDF } from 'jspdf';
 import { AppState } from '../types';
+import { addToOutbox } from './offlineStore';
 
 // REEMPLAZA ESTA URL CON LA QUE TE DA GOOGLE AL IMPLEMENTAR LA APLICACIÓN WEB
 const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbwBJTP37mQAW1LlCAz9CE3L8sK07iI5VY46WeKRh6eUDpZhRwkOh1seESV_brQeDKRdpw/exec';
@@ -28,8 +29,10 @@ function addNewPage(pdf: jsPDF): number {
 
 export interface FinalizeResult {
   uploaded: boolean;   // true solo si Google confirmó que recibió el reporte
+  queued?: boolean;    // true si no había conexión: el reporte quedó guardado en el celular y se envía solo después
   filename: string;
-  error?: string;      // mensaje para mostrar al instalador si uploaded = false
+  reportId?: string;
+  error?: string;      // mensaje para mostrar al instalador si no se pudo enviar ni guardar
   pdf: jsPDF;          // se devuelve para poder ofrecer "Descargar PDF" si falla el envío
 }
 
@@ -199,19 +202,71 @@ function hashString(str: string): string {
 // Espera hasta ~60 s porque el script puede seguir procesando fotos y mail.
 async function confirmarRecepcion(reportId: string): Promise<boolean> {
   let respuestasInvalidas = 0;
+  let fallasDeRed = 0;
   for (let i = 0; i < 12; i++) {
-    await new Promise(r => setTimeout(r, 5000));
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+    await new Promise(r => setTimeout(r, 5000));
     try {
       const res = await fetch(`${APPS_SCRIPT_URL}?accion=estado&id=${encodeURIComponent(reportId)}`);
+      fallasDeRed = 0;
       const j = await res.json();
       if (j && j.received === true) return true;
     } catch (e) {
-      // SyntaxError = el script no entiende la consulta (version vieja): no tiene sentido seguir
-      if (e instanceof SyntaxError && ++respuestasInvalidas >= 2) return false;
+      if (e instanceof SyntaxError) {
+        // el script no entiende la consulta (version vieja): no tiene sentido seguir
+        if (++respuestasInvalidas >= 2) return false;
+      } else if (++fallasDeRed >= 3) {
+        return false; // sin senal: no tiene sentido seguir esperando
+      }
     }
   }
   return false;
+}
+
+export interface SendOutcome {
+  ok: boolean;
+  definitive?: boolean; // true = Google respondio explicitamente que fallo (no es un problema de conexion)
+  error?: string;
+}
+
+// Envia un reporte a Google. Se usa al finalizar y tambien al vaciar la cola de pendientes.
+export async function sendReportPayload(payload: any): Promise<SendOutcome> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 120000); // 2 min maximo
+
+  try {
+    const response = await fetch(APPS_SCRIPT_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      signal: controller.signal,
+      body: JSON.stringify(payload),
+    });
+
+    if (!response.ok) {
+      throw new Error(`El servidor respondió con error (${response.status}).`);
+    }
+    const resData = await response.json();
+    if (!resData.success) {
+      throw new ScriptRejected(resData.error || 'Google rechazó el envío.');
+    }
+    return { ok: true };
+  } catch (err: any) {
+    console.error("Error en la sincronización:", err);
+    if (err instanceof ScriptRejected) {
+      return { ok: false, definitive: true, error: err.message };
+    }
+    // Resultado incierto (corte de red, timeout, respuesta perdida): puede haber llegado igual.
+    // Le preguntamos a Google antes de dar el envio por fallido.
+    if (await confirmarRecepcion(payload.reportId)) return { ok: true };
+
+    let msg: string;
+    if (err?.name === 'AbortError') msg = 'El envío tardó demasiado. Revisá tu conexión.';
+    else if (err instanceof TypeError) msg = 'No se pudo conectar con Google Drive. Revisá tu conexión a internet.';
+    else msg = err?.message || 'No se pudo enviar el reporte a Google Drive.';
+    return { ok: false, definitive: false, error: msg };
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 export async function finalizeReport(data: AppState, metrics: any): Promise<FinalizeResult> {
@@ -257,74 +312,65 @@ export async function finalizeReport(data: AppState, metrics: any): Promise<Fina
   else if (data.farosExtraConfig === 'NO') farosExtraStatus = "No Lleva";
 
   const reportId = `${data.sprAiNumber || 'SN'}-${hashString(JSON.stringify(data))}`;
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 120000); // 2 min maximo
 
-  let failure: string | null = null;
-  try {
-    const response = await fetch(APPS_SCRIPT_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain' },
-      signal: controller.signal,
-      body: JSON.stringify({ 
+  const payload = {
+    reportId,
+    createdAt: new Date().toISOString(), // cuando se completó en campo (puede enviarse mucho después)
+    filename,
+    base64,
+    mimeType: 'application/pdf',
+    photos: data.sections.flatMap(s => s.items).flatMap(i => i.photos || []),
+    metrics: {
+      sprAiNumber: data.sprAiNumber,
+      clientName: data.clientName,
+      dateInicio: data.dateInicio,
+      dateFin: data.dateFin,
+      signerName: data.signerName,
+      signerCompany: data.signerCompany,
+      itemsIncompletosCount: countIncompletos,
+      itemsIncompletosDesc: descIncompletos,
+      materialesFaltantes: materiales,
+      materialesNoConformes: noConformes,
+      dobleTanque: dobleTanque,
+      compresor: compresorStatus,
+      farosExtra: farosExtraStatus,
+      ...metrics
+    }
+  };
+
+  // Si el navegador ya sabe que no hay conexion, ni intentamos enviar.
+  const outcome: SendOutcome = (typeof navigator !== 'undefined' && navigator.onLine === false)
+    ? { ok: false, definitive: false, error: 'Sin conexión a internet.' }
+    : await sendReportPayload(payload);
+
+  if (outcome.ok) {
+    // Descarga local solo DESPUES de enviar, y no en iPhone (ahi iOS manda la app a segundo plano).
+    if (!isIOS()) {
+      try { pdf.save(filename); } catch (e) { console.error(e); }
+    }
+    return { uploaded: true, filename, reportId, pdf };
+  }
+
+  let error = outcome.error || 'No se pudo enviar el reporte.';
+  if (!outcome.definitive) {
+    // Problema de conexion: guardamos el reporte completo en el celular y se envia solo cuando haya señal.
+    try {
+      await addToOutbox({
         reportId,
-        filename, 
-        base64, 
-        mimeType: 'application/pdf',
-        photos: data.sections.flatMap(s => s.items).flatMap(i => i.photos || []),
-        metrics: {
-          sprAiNumber: data.sprAiNumber,
-          clientName: data.clientName,
-          dateInicio: data.dateInicio,
-          dateFin: data.dateFin,
-          signerName: data.signerName,
-          signerCompany: data.signerCompany,
-          itemsIncompletosCount: countIncompletos,
-          itemsIncompletosDesc: descIncompletos,
-          materialesFaltantes: materiales,
-          materialesNoConformes: noConformes, // 🔄 2. NUEVO: Enviamos el dato al JSON de Google Apps Script
-          dobleTanque: dobleTanque,
-          compresor: compresorStatus,    
-          farosExtra: farosExtraStatus,  
-          ...metrics
-        }
-      }),
-    });
-
-    if (!response.ok) {
-      throw new Error(`El servidor respondió con error (${response.status}).`);
+        filename,
+        clientName: data.clientName || '',
+        sprAiNumber: data.sprAiNumber || '',
+        createdAt: Date.now(),
+        attempts: 1,
+        lastError: outcome.error,
+        payload,
+      });
+      return { uploaded: false, queued: true, filename, reportId, pdf };
+    } catch (e) {
+      console.error('No se pudo guardar en la cola', e);
+      error += ' Además no se pudo guardar el reporte en el celular para enviarlo más tarde: descargá el PDF.';
     }
-    const resData = await response.json();
-    if (!resData.success) {
-      throw new ScriptRejected(resData.error || 'Google rechazó el envío.');
-    }
-  } catch (err: any) {
-    console.error("Error en la sincronización:", err);
-    if (err instanceof ScriptRejected) {
-      // Google respondio explicitamente que fallo: no hay nada que confirmar
-      failure = err.message;
-    } else {
-      // Resultado incierto (corte de red, timeout, respuesta perdida): puede haber llegado igual.
-      // Le preguntamos a Google antes de dar el envio por fallido.
-      const llego = await confirmarRecepcion(reportId);
-      if (!llego) {
-        if (err?.name === 'AbortError') failure = 'El envío tardó demasiado. Revisá tu conexión e intentá de nuevo.';
-        else if (err instanceof TypeError) failure = 'No se pudo conectar con Google Drive. Revisá tu conexión a internet e intentá de nuevo.';
-        else failure = err?.message || 'No se pudo enviar el reporte a Google Drive.';
-      }
-    }
-  } finally {
-    clearTimeout(timeoutId);
   }
 
-  if (failure) {
-    return { uploaded: false, filename, error: failure, pdf };
-  }
-
-  // Descarga local solo DESPUES de enviar, y no en iPhone (ahi iOS manda la app a segundo plano).
-  if (!isIOS()) {
-    try { pdf.save(filename); } catch (e) { console.error(e); }
-  }
-
-  return { uploaded: true, filename, pdf };
+  return { uploaded: false, filename, reportId, error, pdf };
 }

@@ -1,10 +1,12 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { INITIAL_SECTIONS } from './constants';
 import { AppState, ChecklistItem, HistoryItem } from './types';
 import { ChecklistItemCard } from './components/ChecklistItemCard';
 import { SignaturePad } from './components/SignaturePad';
 import { DeepAgroLogo } from './components/Logos';
 import { finalizeReport, FinalizeResult } from './utils/pdfExport';
+import { loadDraft, saveDraft, clearDraft, listOutbox, onOutboxChange, requestPersistentStorage, OutboxMeta } from './utils/offlineStore';
+import { flushOutbox, descargarPdfPendiente } from './utils/outbox';
 import {
   Download,
   Trash2,
@@ -20,7 +22,9 @@ import {
   Menu,
   CheckCircle2,
   AlertCircle,
-  HelpCircle
+  HelpCircle,
+  WifiOff,
+  CloudUpload
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { clsx, type ClassValue } from 'clsx';
@@ -36,7 +40,6 @@ const Loader2 = ({ className, size = 24 }: { className?: string; size?: number }
   </svg>
 );
 
-const STORAGE_KEY = 'sprai_field_ops_state_v3';
 const HISTORY_KEY = 'sprai_field_ops_history_v1';
 const CHECKLIST_VERSION = "1.0"; 
 const MANUAL_URL = "https://drive.google.com/file/d/1QbV19gyzQJ7m-RmMByxMsYnTQI7TCr_4/view?usp=sharing";
@@ -108,19 +111,26 @@ export default function App() {
   const [showDraftModal, setShowDraftModal] = useState(false);
   const [isFinished, setIsFinished] = useState(false); 
   const [uploadError, setUploadError] = useState<UploadFailure | null>(null);
+  const [successKind, setSuccessKind] = useState<'sent' | 'queued'>('sent');
+  const [outbox, setOutbox] = useState<OutboxMeta[]>([]);
+  const [isOnline, setIsOnline] = useState<boolean>(typeof navigator === 'undefined' ? true : navigator.onLine);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncMsg, setSyncMsg] = useState<string | null>(null);
+  const [draftSaveFailed, setDraftSaveFailed] = useState(false);
+  const stateRef = useRef(state);
+  const isFinishedRef = useRef(false);
+  stateRef.current = state;
+  isFinishedRef.current = isFinished;
+  const pendingIds = useMemo(() => new Set(outbox.map(o => o.reportId)), [outbox]);
 
-  // Al arrancar, revisamos si hay un borrador pendiente
+  // Al arrancar, revisamos si hay un borrador pendiente (guardado en el celular, con fotos)
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed.clientName || parsed.sprAiNumber) {
-          setPendingDraft(parsed);
-          setShowDraftModal(true);
-        }
+    loadDraft().then(parsed => {
+      if (parsed && (parsed.clientName || parsed.sprAiNumber)) {
+        setPendingDraft(parsed as ExtendedAppState);
+        setShowDraftModal(true);
       }
-    } catch (e) { console.error(e); }
+    }).catch(e => console.error(e));
   }, []);
 
   const [history, setHistory] = useState<HistoryItem[]>(() => {
@@ -139,18 +149,71 @@ export default function App() {
   const [currentGroupId, setCurrentGroupId] = useState('mod'); 
   const [isGenerating, setIsGenerating] = useState(false);
 
-  // Auto-guardado condicional
+  // Auto-guardado del borrador en IndexedDB (aguanta fotos). Espera un instante para no escribir en cada tecla.
   useEffect(() => {
-    if (!isFinished && (state.clientName || state.sprAiNumber)) {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-      } catch (e) {
-        // Sin espacio en el celular: guardamos al menos los textos (sin fotos ni firma)
-        console.error(e);
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(stripHeavy(state))); } catch (e2) { console.error(e2); }
-      }
-    }
+    if (isFinished || !(state.clientName || state.sprAiNumber)) return;
+    const t = setTimeout(() => {
+      saveDraft(state).then(() => setDraftSaveFailed(false)).catch(e => { console.error(e); setDraftSaveFailed(true); });
+    }, 600);
+    return () => clearTimeout(t);
   }, [state, isFinished]);
+
+  // Si el celular manda la app a segundo plano (por ejemplo al abrir la camara), guardamos YA.
+  useEffect(() => {
+    const guardarYa = () => {
+      const st = stateRef.current;
+      if (!isFinishedRef.current && (st.clientName || st.sprAiNumber)) saveDraft(st).then(() => setDraftSaveFailed(false)).catch(() => setDraftSaveFailed(true));
+    };
+    const onVis = () => { if (document.visibilityState === 'hidden') guardarYa(); };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', guardarYa);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', guardarYa);
+    };
+  }, []);
+
+  // ---------- Reportes pendientes de envio (modo sin conexion) ----------
+  const refreshOutbox = useCallback(() => { listOutbox().then(setOutbox).catch(() => {}); }, []);
+
+  const syncNow = useCallback(async (force = false) => {
+    const pending = await listOutbox();
+    if (pending.length === 0) { setOutbox([]); return; }
+    setIsSyncing(true);
+    try {
+      const { sent } = await flushOutbox({ force });
+      if (sent > 0) {
+        setSyncMsg(`✅ ${sent === 1 ? 'Se envió 1 reporte pendiente' : `Se enviaron ${sent} reportes pendientes`} a Google Drive.`);
+        setTimeout(() => setSyncMsg(null), 8000);
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsSyncing(false);
+      refreshOutbox();
+    }
+  }, [refreshOutbox]);
+
+  useEffect(() => {
+    requestPersistentStorage();
+    refreshOutbox();
+    const unsub = onOutboxChange(refreshOutbox);
+    const goOnline = () => { setIsOnline(true); syncNow(); };
+    const goOffline = () => setIsOnline(false);
+    const onVisible = () => { if (document.visibilityState === 'visible') syncNow(); };
+    window.addEventListener('online', goOnline);
+    window.addEventListener('offline', goOffline);
+    document.addEventListener('visibilitychange', onVisible);
+    syncNow(); // al abrir la app, intenta enviar lo que haya quedado pendiente
+    const timer = setInterval(() => { if (navigator.onLine) syncNow(); }, 30000);
+    return () => {
+      unsub();
+      window.removeEventListener('online', goOnline);
+      window.removeEventListener('offline', goOffline);
+      document.removeEventListener('visibilitychange', onVisible);
+      clearInterval(timer);
+    };
+  }, [refreshOutbox, syncNow]);
 
   useEffect(() => {
     window.scrollTo(0, 0);
@@ -290,8 +353,8 @@ export default function App() {
 
       const result: FinalizeResult = await finalizeReport(finalStateToExport, metricsForExcel);
 
-      if (!result.uploaded) {
-        // No se pudo enviar: NO se borra nada. El instalador puede reintentar o bajar el PDF.
+      if (!result.uploaded && !result.queued) {
+        // Error definitivo: NO se borra nada. El instalador puede reintentar o bajar el PDF.
         setUploadError({
           message: result.error || 'No se pudo enviar el reporte.',
           pdf: result.pdf,
@@ -300,8 +363,10 @@ export default function App() {
         return;
       }
 
+      // Enviado a Drive, o guardado en el celular esperando conexion: lo anotamos en el historial
       const newHistoryItem: HistoryItem = {
         id: crypto.randomUUID(),
+        reportId: result.reportId,
         date: new Date().toLocaleDateString(),
         clientName: state.clientName || 'Cliente',
         sprAiNumber: state.sprAiNumber || 'S/N',
@@ -312,10 +377,14 @@ export default function App() {
       const updatedHistory = [newHistoryItem, ...history].slice(0, 50);
       setHistory(updatedHistory);
       try { localStorage.setItem(HISTORY_KEY, JSON.stringify(updatedHistory)); } catch (e) { console.error(e); }
-      try { localStorage.removeItem(STORAGE_KEY); } catch (e) { console.error(e); }
 
+      isFinishedRef.current = true; // frena el autoguardado antes de borrar el borrador
       setIsFinished(true);
+      try { await clearDraft(); } catch (e) { console.error(e); }
+
+      setSuccessKind(result.queued ? 'queued' : 'sent');
       setShowSuccessToast(true);
+      if (result.queued) refreshOutbox();
     } catch (error) {
       console.error(error);
       setUploadError({
@@ -382,10 +451,42 @@ export default function App() {
                 <a href={MANUAL_URL} target="_blank" className="flex items-center gap-1 text-[10px] font-black text-white/50 hover:text-brand-gold"><BookOpen size={12}/> MANUAL</a>
              </div>
             <button onClick={() => setShowHistory(true)} className="p-2.5 bg-white/5 rounded-lg text-brand-gold hover:bg-white/10"><History size={22}/></button>
-            <button onClick={() => { if(confirm("¿Estás seguro de que quieres borrar todo? Esto limpiará el checklist para una nueva carga.")) { localStorage.removeItem(STORAGE_KEY); window.location.reload(); } }} className="text-white/20 hover:text-red-400 p-2.5"><Trash2 size={22}/></button>
+            <button onClick={() => { if(confirm("¿Estás seguro de que quieres borrar todo? Esto limpiará el checklist para una nueva carga.")) { clearDraft().finally(() => window.location.reload()); } }} className="text-white/20 hover:text-red-400 p-2.5"><Trash2 size={22}/></button>
           </div>
         </div>
       </header>
+
+      {(!isOnline || outbox.length > 0) && (
+        <div className="bg-brand-gold text-brand-green-dark px-4 py-2 shrink-0 z-[95] flex items-center justify-between gap-3 text-[11px] font-black">
+          <div className="flex items-center gap-2 min-w-0">
+            {!isOnline ? <WifiOff size={16} className="shrink-0" /> : <CloudUpload size={16} className="shrink-0" />}
+            <span className="leading-tight">
+              {!isOnline ? 'SIN CONEXIÓN: podés seguir completando, todo se guarda en el celular.' : ''}
+              {outbox.length > 0 ? ` ${outbox.length} reporte${outbox.length > 1 ? 's' : ''} pendiente${outbox.length > 1 ? 's' : ''} de envío.` : ''}
+            </span>
+          </div>
+          {outbox.length > 0 && (
+            <div className="flex items-center gap-3 shrink-0">
+              <button onClick={() => setShowHistory(true)} className="underline">VER</button>
+              {isOnline && (
+                <button onClick={() => syncNow(true)} disabled={isSyncing} className="bg-brand-green-dark text-brand-gold px-3 py-1 rounded-lg disabled:opacity-50">
+                  {isSyncing ? 'ENVIANDO…' : 'ENVIAR AHORA'}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {draftSaveFailed && !isFinished && (
+        <div className="bg-red-600 text-white px-4 py-2 shrink-0 z-[95] text-[11px] font-black">
+          ⚠️ NO SE PUEDE GUARDAR EL AVANCE: el celular se quedó sin espacio. Si cerrás la app ahora se pierde lo cargado. Liberá espacio (borrá fotos o apps) o terminá y enviá el checklist ya.
+        </div>
+      )}
+
+      {syncMsg && (
+        <div className="bg-emerald-600 text-white px-4 py-2 shrink-0 z-[95] text-[11px] font-black">{syncMsg}</div>
+      )}
 
       <div className="flex flex-1 overflow-hidden">
         <aside className="w-64 bg-brand-green-dark border-r border-white/5 flex flex-col shrink-0 hidden md:flex">
@@ -878,8 +979,8 @@ export default function App() {
               <div className="flex items-center gap-3">
                 <div className="bg-brand-green-dark p-2 rounded-full text-brand-gold"><UserCheck size={22} /></div>
                 <div>
-                  <p className="text-brand-green-dark font-black text-sm uppercase leading-none">¡REPORTE GENERADO!</p>
-                  <p className="text-brand-green-dark/70 text-[10px] font-bold mt-1">Enviado a Google Drive correctamente.</p>
+                  <p className="text-brand-green-dark font-black text-sm uppercase leading-none">{successKind === 'queued' ? '¡REPORTE GUARDADO!' : '¡REPORTE GENERADO!'}</p>
+                  <p className="text-brand-green-dark/70 text-[10px] font-bold mt-1">{successKind === 'queued' ? 'Sin conexión: quedó guardado en el celular y se enviará solo cuando haya señal. Abrí la app con señal para que se complete el envío.' : 'Enviado a Google Drive correctamente.'}</p>
                 </div>
               </div>
               <button
@@ -902,12 +1003,30 @@ export default function App() {
                 <button onClick={() => setShowHistory(false)} className="p-3 bg-white/10 rounded-full text-white"><X size={24}/></button>
               </div>
               <div className="flex-1 overflow-y-auto custom-scrollbar space-y-3">
+                {outbox.length > 0 && (
+                  <div className="bg-brand-gold/10 border border-brand-gold/30 rounded-3xl p-4 space-y-3">
+                    <p className="text-brand-gold font-black text-xs uppercase">Pendientes de envío ({outbox.length})</p>
+                    {outbox.map(o => (
+                      <div key={o.reportId} className="bg-black/20 p-4 rounded-2xl flex justify-between items-center gap-3">
+                        <div className="min-w-0">
+                          <p className="text-white font-black text-sm uppercase leading-none truncate">{o.clientName || 'Cliente'}</p>
+                          <p className="text-brand-gold/60 text-[10px] font-bold mt-1.5 uppercase">{o.sprAiNumber || 'S/N'} | {new Date(o.createdAt).toLocaleString()}</p>
+                          {o.lastError && <p className="text-red-300/80 text-[10px] mt-1.5 leading-tight">{o.lastError}</p>}
+                        </div>
+                        <button onClick={() => descargarPdfPendiente(o.reportId)} className="shrink-0 px-3 py-2 bg-white/10 rounded-xl text-white text-[10px] font-black uppercase">PDF</button>
+                      </div>
+                    ))}
+                    <button onClick={() => syncNow(true)} disabled={isSyncing || !isOnline} className="w-full py-3 bg-brand-gold text-brand-green-dark rounded-2xl font-black text-xs uppercase disabled:opacity-40">
+                      {isSyncing ? 'Enviando...' : isOnline ? 'Enviar ahora' : 'Sin conexión'}
+                    </button>
+                  </div>
+                )}
                 {history.length === 0 ? <p className="text-center text-white/20 py-20 font-bold uppercase text-xs">Vacío</p> : 
                   history.map(item => (
                     <div key={item.id} className="bg-white/5 p-5 rounded-3xl border border-white/10 flex justify-between items-center">
                       <div>
                         <p className="text-white font-black text-base uppercase leading-none">{item.clientName}</p>
-                        <p className="text-brand-gold/60 text-[11px] font-bold mt-2 uppercase">{item.sprAiNumber} | {item.date}</p>
+                        <p className="text-brand-gold/60 text-[11px] font-bold mt-2 uppercase">{item.sprAiNumber} | {item.date}{pendingIds.has(item.reportId || '') ? ' | PENDIENTE DE ENVÍO' : ''}</p>
                       </div>
                       <FileText size={20} className="text-brand-gold/30" />
                     </div>
@@ -995,7 +1114,7 @@ export default function App() {
                 </button>
                 <button
                   onClick={() => {
-                    localStorage.removeItem(STORAGE_KEY); 
+                    clearDraft().catch(e => console.error(e)); 
                     setState(initialState);               
                     setShowDraftModal(false);
                   }}

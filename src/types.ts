@@ -44,6 +44,7 @@ export interface AppState {
 
 export interface HistoryItem {
   id: string;
+  reportId?: string;     // para saber si todavia esta pendiente de envio
   timestamp: number;
   date: string;          
   clientName: string;    
