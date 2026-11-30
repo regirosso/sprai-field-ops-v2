@@ -2,7 +2,7 @@
 import { sendReportPayload } from './pdfExport';
 import { listOutbox, getOutboxItem, removeFromOutbox, updateOutboxItem } from './offlineStore';
 
-let flushing = false;
+let inFlight: Promise<{ sent: number }> | null = null;
 
 // Evita que dos pestañas manden lo mismo a la vez (si el navegador soporta Web Locks).
 async function withFlushLock<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
@@ -13,34 +13,40 @@ async function withFlushLock<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
 
 // force = true: también reintenta los reportes que Google rechazó antes (botón "Enviar ahora").
 export async function flushOutbox(opts: { force?: boolean } = {}): Promise<{ sent: number }> {
-  if (flushing) return { sent: 0 };
-  flushing = true;
-  try {
-    return await withFlushLock(async () => {
-      let sent = 0;
-      const metas = await listOutbox();
-      for (const meta of metas) {
-        if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
-        if (meta.definitiveError && !opts.force) continue;
-        const item = await getOutboxItem(meta.reportId);
-        if (!item) continue;
-        const outcome = await sendReportPayload(item.payload);
-        if (outcome.ok) {
-          await removeFromOutbox(item.reportId);
-          sent++;
-        } else {
-          await updateOutboxItem(item.reportId, {
-            attempts: (item.attempts || 0) + 1,
-            lastError: outcome.error,
-            definitiveError: outcome.definitive,
-          });
-          if (!outcome.definitive) break; // sin señal: no seguimos con los demás
-        }
+  // Si ya hay un envío en curso, esperamos a que termine y devolvemos SU resultado
+  // (así quien llamó después también se entera de que se envió, y no muestra "ENVIAR AHORA" antes de tiempo).
+  if (inFlight) {
+    const result = await inFlight;
+    return opts.force ? flushOutbox(opts) : result;
+  }
+  const run = withFlushLock(async () => {
+    let sent = 0;
+    const metas = await listOutbox();
+    for (const meta of metas) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
+      if (meta.definitiveError && !opts.force) continue;
+      const item = await getOutboxItem(meta.reportId);
+      if (!item) continue;
+      const outcome = await sendReportPayload(item.payload);
+      if (outcome.ok) {
+        await removeFromOutbox(item.reportId);
+        sent++;
+      } else {
+        await updateOutboxItem(item.reportId, {
+          attempts: (item.attempts || 0) + 1,
+          lastError: outcome.error,
+          definitiveError: outcome.definitive,
+        });
+        if (!outcome.definitive) break; // sin señal: no seguimos con los demás
       }
-      return { sent };
-    }, { sent: 0 });
+    }
+    return { sent };
+  }, { sent: 0 });
+  inFlight = run;
+  try {
+    return await run;
   } finally {
-    flushing = false;
+    inFlight = null;
   }
 }
 
